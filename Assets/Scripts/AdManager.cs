@@ -2,89 +2,20 @@ using System;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
-#if !UNITY_WEBGL
-using GoogleMobileAds.Api;
-#endif
-
-#if UNITY_WEBGL && !UNITY_EDITOR
-using CrazyGames;
-#endif
-
 public class AdManager : MonoBehaviour
 {
     public static AdManager Instance;
 
-    private Action rewardAction;
     private static int RetryCount = 0;
 
-#if !UNITY_WEBGL
+    private Action onAdSuccess;
+    private Action onAdFail;
+    private bool waitingForAd = false;   // we requested an ad
+    private bool adWasShown = false;     // SDK actually paused for it
 
-    private InterstitialAd interstitialAd;
-    private BannerView bannerView;
-    private RewardedAd rewardedAd;
-
-    private string interstitialId =
-        "ca-app-pub-9565881819222312/2316581261";
-
-    private string bannerId =
-        "ca-app-pub-9565881819222312/5134316292";
-
-    private string rewardedId =
-        "ca-app-pub-9565881819222312/8690417926";
-
-#endif
-
-#if UNITY_WEBGL && !UNITY_EDITOR
-
-    private bool crazyGamesInitialized = false;
-
-#endif
-
-    // =========================================
-    // PLATFORM
-    // =========================================
-
-    private bool IsCrazyGames()
-    {
-#if UNITY_WEBGL && !UNITY_EDITOR
-
-        string url = Application.absoluteURL;
-
-        if (!string.IsNullOrEmpty(url))
-        {
-            if (url.Contains("isCrazyGames=true"))
-                return true;
-
-            if (url.Contains("crazygames.com") ||
-                url.Contains("crazygames."))
-                return true;
-        }
-
-        return CrazySDK.IsAvailable;
-
-#else
-
-        return false;
-
-#endif
-    }
-
-    private bool IsMobileAdPlatform()
-    {
-#if UNITY_ANDROID || UNITY_IOS
-
-        return true;
-
-#else
-
-        return false;
-
-#endif
-    }
-
-    // =========================================
-    // AWAKE
-    // =========================================
+    private bool isPaused = false;
+    private float prevTimeScale = 1f;
+    private bool panelOpenedBySdk = false;
 
     void Awake()
     {
@@ -97,364 +28,126 @@ public class AdManager : MonoBehaviour
             Destroy(gameObject);
             return;
         }
+    }
 
-#if UNITY_WEBGL && !UNITY_EDITOR
+    void OnEnable()
+    {
+        GameMonetize.OnPauseGame += PauseGame;
+        GameMonetize.OnResumeGame += ResumeGame;
+    }
 
-        if (IsCrazyGames())
+    void OnDisable()
+    {
+        GameMonetize.OnPauseGame -= PauseGame;
+        GameMonetize.OnResumeGame -= ResumeGame;
+    }
+
+    // SDK fires this when an ad starts (or from the Verify popup button)
+    void PauseGame()
+    {
+        if (waitingForAd) adWasShown = true;
+
+        if (!isPaused)
         {
-            CrazySDK.Init(() =>
+            isPaused = true;
+            prevTimeScale = Time.timeScale;
+            Time.timeScale = 0f;
+            AudioListener.pause = true;
+        }
+
+        // Open the settings panel only for pauses we did NOT request
+        // (so it doesn't appear on top of our own Continue/Retry ad)
+        if (!waitingForAd)
+        {
+            UiManager ui = FindAnyObjectByType<UiManager>();
+            if (ui != null && !ui.settingsPanel.activeSelf)
             {
-                crazyGamesInitialized = true;
-                Debug.Log("CrazyGames SDK initialized.");
-            });
-
-            return;
-        }
-
-        Debug.Log("WebGL outside CrazyGames. Ads disabled.");
-
-#elif UNITY_ANDROID || UNITY_IOS
-
-        MobileAds.Initialize(initStatus =>
-        {
-            LoadInterstitial();
-            LoadRewardedAd();
-        });
-
-#else
-
-        Debug.Log("Ads disabled in this platform.");
-
-#endif
-    }
-
-    // =========================================
-    // BANNER
-    // =========================================
-
-    public void LoadBanner()
-    {
-#if !UNITY_WEBGL
-
-        if (bannerView != null)
-        {
-            bannerView.Destroy();
-            bannerView = null;
-        }
-
-        bannerView = new BannerView(
-            bannerId,
-            AdSize.Banner,
-            AdPosition.Top
-        );
-
-        AdRequest request = new AdRequest();
-
-        bannerView.LoadAd(request);
-
-#endif
-    }
-
-    public void ShowBanner()
-    {
-#if !UNITY_WEBGL
-
-        if (bannerView == null)
-        {
-            LoadBanner();
-            return;
-        }
-
-        bannerView.Show();
-
-#endif
-    }
-
-    public void HideBanner()
-    {
-#if !UNITY_WEBGL
-
-        if (bannerView != null)
-        {
-            bannerView.Destroy();
-            bannerView = null;
-        }
-
-#endif
-    }
-
-    // =========================================
-    // INTERSTITIAL
-    // =========================================
-
-#if !UNITY_WEBGL
-
-    void LoadInterstitial()
-    {
-        if (!IsMobileAdPlatform())
-            return;
-
-        if (interstitialAd != null)
-        {
-            interstitialAd.Destroy();
-            interstitialAd = null;
-        }
-
-        AdRequest request = new AdRequest();
-
-        InterstitialAd.Load(
-            interstitialId,
-            request,
-            (InterstitialAd ad, LoadAdError error) =>
-            {
-                if (error != null || ad == null)
-                {
-                    Debug.Log("Interstitial failed to load.");
-                    return;
-                }
-
-                interstitialAd = ad;
-
-                ad.OnAdFullScreenContentClosed += () =>
-                {
-                    LoadInterstitial();
-
-                    SceneManager.LoadScene(0);
-                };
-
-                ad.OnAdFullScreenContentFailed += (AdError error) =>
-                {
-                    LoadInterstitial();
-
-                    SceneManager.LoadScene(0);
-                };
+                ui.settingsPanel.SetActive(true);
+                panelOpenedBySdk = true;
             }
-        );
+        }
     }
 
-#endif
+    // SDK fires this after a finished ad AND after a failed ad
+    void ResumeGame()
+    {
+        if (isPaused)
+        {
+            isPaused = false;
+            Time.timeScale = prevTimeScale;
+            AudioListener.pause = false;
+        }
 
-    // =========================================
-    // RETRY AD
-    // =========================================
+        if (panelOpenedBySdk)
+        {
+            panelOpenedBySdk = false;
+            UiManager ui = FindAnyObjectByType<UiManager>();
+            if (ui != null) ui.settingsPanel.SetActive(false);
+        }
 
+        if (waitingForAd)
+        {
+            waitingForAd = false;
+
+            Action success = onAdSuccess;
+            Action fail = onAdFail;
+            bool shown = adWasShown;
+
+            onAdSuccess = null;
+            onAdFail = null;
+            adWasShown = false;
+
+            if (shown) success?.Invoke();
+            else fail?.Invoke();
+        }
+    }
+
+    // ---- Same function names as your old script ----
+
+    // Banners are not used on the web version
+    public void LoadBanner() { }
+    public void ShowBanner() { }
+    public void HideBanner() { }
+
+    // Ad every 4th retry. If the ad fails, still reload the scene.
     public void ShowRetryAd()
     {
         RetryCount++;
 
-        // Show ad every 4th retry
-        if (RetryCount % 4 != 0)
+        if (RetryCount % 4 == 0)
         {
-            SceneManager.LoadScene(0);
-            return;
-        }
-
-#if UNITY_WEBGL && !UNITY_EDITOR
-
-        if (IsCrazyGames())
-        {
-            if (!crazyGamesInitialized)
-            {
-                SceneManager.LoadScene(0);
-                return;
-            }
-
-            CrazySDK.Ad.RequestAd(
-                CrazyAdType.Midgame,
-
-                // AD STARTED
-                () =>
-                {
-                },
-
-                // AD ERROR
-                error =>
-                {
-                    SceneManager.LoadScene(0);
-                },
-
-                // AD FINISHED
-                () =>
-                {
-                    SceneManager.LoadScene(0);
-                }
-            );
-
-            return;
-        }
-
-        // WebGL but not CrazyGames
-        SceneManager.LoadScene(0);
-        return;
-
-#endif
-
-#if UNITY_ANDROID || UNITY_IOS
-
-        if (interstitialAd != null &&
-            interstitialAd.CanShowAd())
-        {
-            interstitialAd.Show();
+            RequestAd(
+                () => SceneManager.LoadScene(0),
+                () => SceneManager.LoadScene(0));
         }
         else
         {
             SceneManager.LoadScene(0);
         }
-
-        return;
-
-#endif
-
-        SceneManager.LoadScene(0);
     }
 
-    // =========================================
-    // REWARDED LOAD
-    // =========================================
-
-#if !UNITY_WEBGL
-
-    void LoadRewardedAd()
-    {
-        if (!IsMobileAdPlatform())
-            return;
-
-        if (rewardedAd != null)
-        {
-            rewardedAd.Destroy();
-            rewardedAd = null;
-        }
-
-        AdRequest request = new AdRequest();
-
-        RewardedAd.Load(
-            rewardedId,
-            request,
-            (RewardedAd ad, LoadAdError error) =>
-            {
-                if (error != null || ad == null)
-                {
-                    Debug.Log("Rewarded failed to load.");
-                    return;
-                }
-
-                rewardedAd = ad;
-
-                ad.OnAdFullScreenContentClosed += () =>
-                {
-                    rewardAction?.Invoke();
-
-                    rewardAction = null;
-
-                    LoadRewardedAd();
-                };
-
-                ad.OnAdFullScreenContentFailed += (AdError error) =>
-                {
-                    rewardAction = null;
-
-                    LoadRewardedAd();
-                };
-            }
-        );
-    }
-
-#endif
-
-    // =========================================
-    // REWARDED AD
-    // =========================================
-
+    // Continue button: reward ONLY if the ad really played
     public void ShowRewardedAd(Action onReward)
     {
-        rewardAction = onReward;
-
-#if UNITY_WEBGL && !UNITY_EDITOR
-
-        if (IsCrazyGames())
-        {
-            if (!crazyGamesInitialized)
+        RequestAd(
+            onReward,
+            () =>
             {
-                rewardAction = null;
-
-                UiManager ui = FindObjectOfType<UiManager>();
-
-                if (ui != null)
-                    ui.ShowNoInternetMessage();
-
-                return;
-            }
-
-            CrazySDK.Ad.RequestAd(
-                CrazyAdType.Rewarded,
-
-                // AD STARTED
-                () =>
-                {
-                },
-
-                // AD ERROR
-                error =>
-                {
-                    rewardAction = null;
-
-                    UiManager ui =
-                        FindObjectOfType<UiManager>();
-
-                    if (ui != null)
-                        ui.ShowNoInternetMessage();
-                },
-
-                // AD FINISHED
-                () =>
-                {
-                    rewardAction?.Invoke();
-
-                    rewardAction = null;
-                }
-            );
-
-            return;
-        }
-
-        // WebGL outside CrazyGames
-        rewardAction = null;
-
-        UiManager webGLUI =
-            FindObjectOfType<UiManager>();
-
-        if (webGLUI != null)
-            webGLUI.ShowNoInternetMessage();
-
-        return;
-
-#endif
-
-#if UNITY_ANDROID || UNITY_IOS
-
-        if (rewardedAd != null &&
-            rewardedAd.CanShowAd())
-        {
-            rewardedAd.Show((Reward reward) =>
-            {
-                // Reward is given after the ad closes
+                UiManager ui = FindAnyObjectByType<UiManager>();
+                if (ui != null) ui.ShowNoInternetMessage();   // already in your UiManager
             });
-        }
-        else
-        {
-            rewardAction = null;
+    }
 
-            UiManager ui =
-                FindObjectOfType<UiManager>();
-
-            if (ui != null)
-                ui.ShowNoInternetMessage();
-        }
-
-        return;
-
+    void RequestAd(Action success, Action fail)
+    {
+#if UNITY_EDITOR
+        success?.Invoke();   // ads don't run in the editor
+#else
+        onAdSuccess = success;
+        onAdFail = fail;
+        adWasShown = false;
+        waitingForAd = true;
+        GameMonetize.Instance.ShowAd();
 #endif
-
-        rewardAction = null;
     }
 }
